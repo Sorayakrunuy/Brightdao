@@ -12,6 +12,10 @@
 (define-constant ERR_VOTING_CLOSED (err u105))
 (define-constant ERR_INVALID_STATUS (err u106))
 (define-constant ERR_NOT_CONTRACTOR (err u107))
+(define-constant ERR_REWARD_ALREADY_CLAIMED (err u108))
+(define-constant ERR_NO_REWARDS_AVAILABLE (err u109))
+(define-constant ERR_INVALID_PERIOD (err u110))
+(define-constant ERR_REWARD_SYSTEM_INACTIVE (err u111))
 
 (define-constant STATUS_REPORTED u0)
 (define-constant STATUS_APPROVED u1)
@@ -21,10 +25,17 @@
 
 (define-constant VOTING_PERIOD u144)
 (define-constant MIN_VOTES_REQUIRED u3)
+(define-constant REWARD_DISTRIBUTION_PERIOD u1008)
+(define-constant MIN_ACTIVITY_THRESHOLD u3)
+(define-constant REWARD_POOL_PERCENTAGE u5)
+(define-constant MAX_REWARD_MULTIPLIER u300)
 
 (define-data-var next-report-id uint u1)
 (define-data-var treasury-balance uint u0)
 (define-data-var total-members uint u0)
+(define-data-var current-reward-period uint u1)
+(define-data-var reward-system-active bool true)
+(define-data-var last-reward-distribution uint u0)
 
 (define-map streetlight-reports
   uint
@@ -67,6 +78,33 @@
   }
 )
 
+(define-map member-activity
+  principal
+  {
+    reports-created: uint,
+    votes-cast: uint,
+    successful-votes: uint,
+    last-activity: uint,
+    activity-score: uint
+  }
+)
+
+(define-map reward-claims
+  { period: uint, member: principal }
+  { amount: uint, claimed-at: uint }
+)
+
+(define-map period-statistics
+  uint
+  {
+    total-participants: uint,
+    total-reward-pool: uint,
+    distribution-complete: bool,
+    period-start: uint,
+    period-end: uint
+  }
+)
+
 (define-public (join-dao)
   (let ((caller tx-sender))
     (asserts! (is-none (map-get? dao-members caller)) ERR_NOT_AUTHORIZED)
@@ -74,6 +112,13 @@
       joined-at: stacks-block-height,
       reputation: u0,
       is-contractor: false
+    })
+    (map-set member-activity caller {
+      reports-created: u0,
+      votes-cast: u0,
+      successful-votes: u0,
+      last-activity: stacks-block-height,
+      activity-score: u0
     })
     (var-set total-members (+ (var-get total-members) u1))
     (ok true)
@@ -232,6 +277,151 @@
   )
 )
 
+(define-private (update-member-activity (member principal) (action (string-ascii 10)))
+  (let ((activity (default-to { reports-created: u0, votes-cast: u0, successful-votes: u0, last-activity: u0, activity-score: u0 } 
+                    (map-get? member-activity member))))
+    (if (is-eq action "report")
+      (begin
+        (map-set member-activity member 
+          (merge activity { 
+            reports-created: (+ (get reports-created activity) u1),
+            last-activity: stacks-block-height,
+            activity-score: (+ (get activity-score activity) u10)
+          }))
+        (ok true)
+      )
+      (if (is-eq action "vote")
+        (begin
+          (map-set member-activity member 
+            (merge activity { 
+              votes-cast: (+ (get votes-cast activity) u1),
+              last-activity: stacks-block-height,
+              activity-score: (+ (get activity-score activity) u5)
+            }))
+          (ok true)
+        )
+        (ok true)
+      )
+    )
+  )
+)
+
+(define-private (calculate-member-reward (member principal) (period uint))
+  (let (
+    (activity (default-to { reports-created: u0, votes-cast: u0, successful-votes: u0, last-activity: u0, activity-score: u0 } 
+                (map-get? member-activity member)))
+    (member-info (unwrap! (map-get? dao-members member) u0))
+    (base-score (get activity-score activity))
+    (reputation-multiplier (if (< (+ (get reputation member-info) u100) MAX_REWARD_MULTIPLIER) 
+                            (+ (get reputation member-info) u100) 
+                            MAX_REWARD_MULTIPLIER))
+    (activity-multiplier (if (>= (get votes-cast activity) MIN_ACTIVITY_THRESHOLD) u150 u100))
+  )
+    (/ (* base-score reputation-multiplier activity-multiplier) u10000)
+  )
+)
+
+(define-public (initialize-reward-period)
+  (let (
+    (current-height stacks-block-height)
+    (last-distribution (var-get last-reward-distribution))
+    (period (var-get current-reward-period))
+  )
+    (asserts! (var-get reward-system-active) ERR_REWARD_SYSTEM_INACTIVE)
+    (asserts! (>= (- current-height last-distribution) REWARD_DISTRIBUTION_PERIOD) ERR_INVALID_PERIOD)
+    
+    (let ((reward-pool (/ (* (var-get treasury-balance) REWARD_POOL_PERCENTAGE) u100)))
+      (map-set period-statistics period {
+        total-participants: u0,
+        total-reward-pool: reward-pool,
+        distribution-complete: false,
+        period-start: current-height,
+        period-end: (+ current-height REWARD_DISTRIBUTION_PERIOD)
+      })
+      (var-set last-reward-distribution current-height)
+      (var-set current-reward-period (+ period u1))
+      (ok period)
+    )
+  )
+)
+
+(define-public (calculate-and-distribute-rewards (member principal))
+  (let (
+    (current-period (- (var-get current-reward-period) u1))
+    (period-stats (unwrap! (map-get? period-statistics current-period) ERR_INVALID_PERIOD))
+    (member-reward (calculate-member-reward member current-period))
+  )
+    (asserts! (var-get reward-system-active) ERR_REWARD_SYSTEM_INACTIVE)
+    (asserts! (is-none (map-get? reward-claims { period: current-period, member: member })) ERR_REWARD_ALREADY_CLAIMED)
+    (asserts! (> member-reward u0) ERR_NO_REWARDS_AVAILABLE)
+    (asserts! (>= (get total-reward-pool period-stats) member-reward) ERR_INSUFFICIENT_FUNDS)
+    
+    (map-set reward-claims { period: current-period, member: member } {
+      amount: member-reward,
+      claimed-at: stacks-block-height
+    })
+    
+    (map-set period-statistics current-period 
+      (merge period-stats { 
+        total-participants: (+ (get total-participants period-stats) u1),
+        total-reward-pool: (- (get total-reward-pool period-stats) member-reward)
+      }))
+    
+    (ok member-reward)
+  )
+)
+
+(define-public (claim-reward (period uint))
+  (let (
+    (caller tx-sender)
+    (reward-data (unwrap! (map-get? reward-claims { period: period, member: caller }) ERR_NO_REWARDS_AVAILABLE))
+    (reward-amount (get amount reward-data))
+  )
+    (asserts! (var-get reward-system-active) ERR_REWARD_SYSTEM_INACTIVE)
+    (asserts! (>= (var-get treasury-balance) reward-amount) ERR_INSUFFICIENT_FUNDS)
+    
+    (try! (as-contract (stx-transfer? reward-amount tx-sender caller)))
+    (var-set treasury-balance (- (var-get treasury-balance) reward-amount))
+    
+    (map-delete reward-claims { period: period, member: caller })
+    
+    (ok reward-amount)
+  )
+)
+
+(define-public (update-successful-votes (report-id uint))
+  (let (
+    (report (unwrap! (map-get? streetlight-reports report-id) ERR_REPORT_NOT_FOUND))
+    (winning-vote (> (get votes-for report) (get votes-against report)))
+  )
+    (asserts! (is-eq (get status report) STATUS_APPROVED) ERR_INVALID_STATUS)
+    
+    (fold update-voter-success 
+      (list { report-id: report-id, winning-vote: winning-vote })
+      (ok true))
+  )
+)
+
+(define-private (update-voter-success (vote-data { report-id: uint, winning-vote: bool }) (acc (response bool uint)))
+  (let (
+    (report-id (get report-id vote-data))
+    (winning-vote (get winning-vote vote-data))
+  )
+    (match acc
+      success (ok true)
+      error (err error)
+    )
+  )
+)
+
+(define-public (toggle-reward-system (active bool))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (var-set reward-system-active active)
+    (ok active)
+  )
+)
+
 (define-read-only (get-report (report-id uint))
   (map-get? streetlight-reports report-id)
 )
@@ -270,6 +460,55 @@
       (< stacks-block-height (get voting-ends-at report))
       (is-eq (get status report) STATUS_REPORTED))
     false
+  )
+)
+
+(define-read-only (get-member-activity (member principal))
+  (map-get? member-activity member)
+)
+
+(define-read-only (get-reward-claim (period uint) (member principal))
+  (map-get? reward-claims { period: period, member: member })
+)
+
+(define-read-only (get-period-statistics (period uint))
+  (map-get? period-statistics period)
+)
+
+(define-read-only (get-current-reward-period)
+  (var-get current-reward-period)
+)
+
+(define-read-only (get-reward-system-status)
+  (var-get reward-system-active)
+)
+
+(define-read-only (calculate-potential-reward (member principal))
+  (let (
+    (current-period (- (var-get current-reward-period) u1))
+    (calculated-reward (calculate-member-reward member current-period))
+  )
+    (some calculated-reward)
+  )
+)
+
+(define-read-only (get-last-reward-distribution)
+  (var-get last-reward-distribution)
+)
+
+(define-read-only (get-reward-pool-info)
+  (let (
+    (current-period (- (var-get current-reward-period) u1))
+    (period-stats (map-get? period-statistics current-period))
+    (total-treasury (var-get treasury-balance))
+    (available-pool (/ (* total-treasury REWARD_POOL_PERCENTAGE) u100))
+  )
+    {
+      total-treasury: total-treasury,
+      available-pool: available-pool,
+      current-period: current-period,
+      period-stats: period-stats
+    }
   )
 )
 
