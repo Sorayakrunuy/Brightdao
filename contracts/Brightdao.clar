@@ -16,6 +16,11 @@
 (define-constant ERR_NO_REWARDS_AVAILABLE (err u109))
 (define-constant ERR_INVALID_PERIOD (err u110))
 (define-constant ERR_REWARD_SYSTEM_INACTIVE (err u111))
+(define-constant ERR_EMERGENCY_NOT_FOUND (err u112))
+(define-constant ERR_INVALID_SEVERITY (err u113))
+(define-constant ERR_EMERGENCY_ALREADY_HANDLED (err u114))
+(define-constant ERR_RESPONSE_TIME_EXCEEDED (err u115))
+(define-constant ERR_INSUFFICIENT_EMERGENCY_FUNDS (err u116))
 
 (define-constant STATUS_REPORTED u0)
 (define-constant STATUS_APPROVED u1)
@@ -29,6 +34,12 @@
 (define-constant MIN_ACTIVITY_THRESHOLD u3)
 (define-constant REWARD_POOL_PERCENTAGE u5)
 (define-constant MAX_REWARD_MULTIPLIER u300)
+(define-constant EMERGENCY_VOTING_PERIOD u24)
+(define-constant EMERGENCY_RESPONSE_TIME u48)
+(define-constant SEVERITY_LOW u1)
+(define-constant SEVERITY_MEDIUM u2)
+(define-constant SEVERITY_HIGH u3)
+(define-constant SEVERITY_CRITICAL u4)
 
 (define-data-var next-report-id uint u1)
 (define-data-var treasury-balance uint u0)
@@ -36,6 +47,8 @@
 (define-data-var current-reward-period uint u1)
 (define-data-var reward-system-active bool true)
 (define-data-var last-reward-distribution uint u0)
+(define-data-var next-emergency-id uint u1)
+(define-data-var emergency-fund-balance uint u0)
 
 (define-map streetlight-reports
   uint
@@ -105,6 +118,50 @@
   }
 )
 
+(define-map emergency-reports
+  uint
+  {
+    reporter: principal,
+    location: (string-ascii 100),
+    description: (string-ascii 500),
+    severity: uint,
+    funding-requested: uint,
+    votes-for: uint,
+    votes-against: uint,
+    status: uint,
+    contractor: (optional principal),
+    created-at: uint,
+    voting-ends-at: uint,
+    response-deadline: uint,
+    escalated: bool
+  }
+)
+
+(define-map emergency-votes
+  { emergency-id: uint, voter: principal }
+  { vote: bool, voted-at: uint }
+)
+
+(define-map contractor-emergency-response
+  principal
+  {
+    active-emergencies: uint,
+    avg-response-time: uint,
+    emergency-rating: uint,
+    penalties: uint
+  }
+)
+
+(define-map emergency-escalations
+  uint
+  {
+    escalated-at: uint,
+    escalated-by: principal,
+    reason: (string-ascii 200),
+    resolved: bool
+  }
+)
+
 (define-public (join-dao)
   (let ((caller tx-sender))
     (asserts! (is-none (map-get? dao-members caller)) ERR_NOT_AUTHORIZED)
@@ -147,6 +204,15 @@
     (var-set treasury-balance (+ (var-get treasury-balance) amount))
     (map-set member-contributions caller 
       (+ (default-to u0 (map-get? member-contributions caller)) amount))
+    (ok true)
+  )
+)
+
+(define-public (contribute-to-emergency-fund (amount uint))
+  (let ((caller tx-sender))
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (try! (stx-transfer? amount caller (as-contract tx-sender)))
+    (var-set emergency-fund-balance (+ (var-get emergency-fund-balance) amount))
     (ok true)
   )
 )
@@ -272,6 +338,182 @@
           completed-jobs: (+ (get completed-jobs contractor-profile) u1)
         }))
     )
+    
+    (ok true)
+  )
+)
+
+(define-public (report-emergency 
+  (location (string-ascii 100)) 
+  (description (string-ascii 500)) 
+  (severity uint) 
+  (funding-requested uint))
+  (let (
+    (caller tx-sender)
+    (emergency-id (var-get next-emergency-id))
+    (current-height stacks-block-height)
+    (response-deadline (+ current-height EMERGENCY_RESPONSE_TIME))
+  )
+    (asserts! (is-some (map-get? dao-members caller)) ERR_NOT_AUTHORIZED)
+    (asserts! (> funding-requested u0) ERR_INVALID_AMOUNT)
+    (asserts! (<= funding-requested (var-get emergency-fund-balance)) ERR_INSUFFICIENT_EMERGENCY_FUNDS)
+    (asserts! (and (>= severity SEVERITY_LOW) (<= severity SEVERITY_CRITICAL)) ERR_INVALID_SEVERITY)
+    
+    (map-set emergency-reports emergency-id {
+      reporter: caller,
+      location: location,
+      description: description,
+      severity: severity,
+      funding-requested: funding-requested,
+      votes-for: u0,
+      votes-against: u0,
+      status: STATUS_REPORTED,
+      contractor: none,
+      created-at: current-height,
+      voting-ends-at: (+ current-height EMERGENCY_VOTING_PERIOD),
+      response-deadline: response-deadline,
+      escalated: false
+    })
+    
+    (var-set next-emergency-id (+ emergency-id u1))
+    (ok emergency-id)
+  )
+)
+
+(define-public (vote-on-emergency (emergency-id uint) (vote-for bool))
+  (let (
+    (caller tx-sender)
+    (emergency (unwrap! (map-get? emergency-reports emergency-id) ERR_EMERGENCY_NOT_FOUND))
+    (current-height stacks-block-height)
+  )
+    (asserts! (is-some (map-get? dao-members caller)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-none (map-get? emergency-votes { emergency-id: emergency-id, voter: caller })) ERR_ALREADY_VOTED)
+    (asserts! (< current-height (get voting-ends-at emergency)) ERR_VOTING_CLOSED)
+    (asserts! (is-eq (get status emergency) STATUS_REPORTED) ERR_INVALID_STATUS)
+    
+    (map-set emergency-votes { emergency-id: emergency-id, voter: caller } {
+      vote: vote-for,
+      voted-at: current-height
+    })
+    
+    (if vote-for
+      (map-set emergency-reports emergency-id 
+        (merge emergency { votes-for: (+ (get votes-for emergency) u1) }))
+      (map-set emergency-reports emergency-id 
+        (merge emergency { votes-against: (+ (get votes-against emergency) u1) }))
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (auto-approve-emergency (emergency-id uint))
+  (let (
+    (emergency (unwrap! (map-get? emergency-reports emergency-id) ERR_EMERGENCY_NOT_FOUND))
+    (current-height stacks-block-height)
+    (total-votes (+ (get votes-for emergency) (get votes-against emergency)))
+    (severity (get severity emergency))
+  )
+    (asserts! (or 
+      (>= current-height (get voting-ends-at emergency))
+      (and (>= severity SEVERITY_HIGH) (>= total-votes u2))
+      (and (is-eq severity SEVERITY_CRITICAL) (>= total-votes u1))
+    ) ERR_VOTING_CLOSED)
+    (asserts! (is-eq (get status emergency) STATUS_REPORTED) ERR_INVALID_STATUS)
+    
+    (if (or 
+         (> (get votes-for emergency) (get votes-against emergency))
+         (and (is-eq severity SEVERITY_CRITICAL) (> (get votes-for emergency) u0))
+        )
+      (map-set emergency-reports emergency-id 
+        (merge emergency { status: STATUS_APPROVED }))
+      (map-set emergency-reports emergency-id 
+        (merge emergency { status: STATUS_REJECTED }))
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (accept-emergency-job (emergency-id uint))
+  (let (
+    (caller tx-sender)
+    (emergency (unwrap! (map-get? emergency-reports emergency-id) ERR_EMERGENCY_NOT_FOUND))
+    (member-info (unwrap! (map-get? dao-members caller) ERR_NOT_AUTHORIZED))
+    (current-height stacks-block-height)
+  )
+    (asserts! (get is-contractor member-info) ERR_NOT_CONTRACTOR)
+    (asserts! (is-eq (get status emergency) STATUS_APPROVED) ERR_INVALID_STATUS)
+    (asserts! (is-none (get contractor emergency)) ERR_NOT_AUTHORIZED)
+    (asserts! (< current-height (get response-deadline emergency)) ERR_RESPONSE_TIME_EXCEEDED)
+    
+    (map-set emergency-reports emergency-id 
+      (merge emergency { 
+        status: STATUS_IN_PROGRESS,
+        contractor: (some caller)
+      }))
+    
+    (let ((contractor-stats (default-to { active-emergencies: u0, avg-response-time: u0, emergency-rating: u50, penalties: u0 } 
+                              (map-get? contractor-emergency-response caller))))
+      (map-set contractor-emergency-response caller 
+        (merge contractor-stats { 
+          active-emergencies: (+ (get active-emergencies contractor-stats) u1)
+        }))
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (complete-emergency-job (emergency-id uint))
+  (let (
+    (caller tx-sender)
+    (emergency (unwrap! (map-get? emergency-reports emergency-id) ERR_EMERGENCY_NOT_FOUND))
+    (funding-amount (get funding-requested emergency))
+    (current-height stacks-block-height)
+    (response-time (- current-height (get created-at emergency)))
+  )
+    (asserts! (is-eq (some caller) (get contractor emergency)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status emergency) STATUS_IN_PROGRESS) ERR_INVALID_STATUS)
+    (asserts! (>= (var-get emergency-fund-balance) funding-amount) ERR_INSUFFICIENT_EMERGENCY_FUNDS)
+    
+    (try! (as-contract (stx-transfer? funding-amount tx-sender caller)))
+    (var-set emergency-fund-balance (- (var-get emergency-fund-balance) funding-amount))
+    
+    (map-set emergency-reports emergency-id 
+      (merge emergency { status: STATUS_COMPLETED }))
+    
+    (let ((contractor-stats (unwrap-panic (map-get? contractor-emergency-response caller))))
+      (map-set contractor-emergency-response caller 
+        (merge contractor-stats { 
+          active-emergencies: (- (get active-emergencies contractor-stats) u1),
+          avg-response-time: (/ (+ (* (get avg-response-time contractor-stats) u9) response-time) u10)
+        }))
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (escalate-emergency (emergency-id uint) (reason (string-ascii 200)))
+  (let (
+    (caller tx-sender)
+    (emergency (unwrap! (map-get? emergency-reports emergency-id) ERR_EMERGENCY_NOT_FOUND))
+    (current-height stacks-block-height)
+  )
+    (asserts! (is-some (map-get? dao-members caller)) ERR_NOT_AUTHORIZED)
+    (asserts! (>= current-height (get response-deadline emergency)) ERR_RESPONSE_TIME_EXCEEDED)
+    (asserts! (not (get escalated emergency)) ERR_EMERGENCY_ALREADY_HANDLED)
+    
+    (map-set emergency-reports emergency-id 
+      (merge emergency { escalated: true }))
+    
+    (map-set emergency-escalations emergency-id {
+      escalated-at: current-height,
+      escalated-by: caller,
+      reason: reason,
+      resolved: false
+    })
     
     (ok true)
   )
@@ -523,3 +765,58 @@
     none
   )
 )
+
+(define-read-only (get-emergency-report (emergency-id uint))
+  (map-get? emergency-reports emergency-id)
+)
+
+(define-read-only (get-emergency-vote (emergency-id uint) (voter principal))
+  (map-get? emergency-votes { emergency-id: emergency-id, voter: voter })
+)
+
+(define-read-only (get-contractor-emergency-stats (contractor principal))
+  (map-get? contractor-emergency-response contractor)
+)
+
+(define-read-only (get-emergency-escalation (emergency-id uint))
+  (map-get? emergency-escalations emergency-id)
+)
+
+(define-read-only (get-emergency-fund-balance)
+  (var-get emergency-fund-balance)
+)
+
+(define-read-only (get-next-emergency-id)
+  (var-get next-emergency-id)
+)
+
+(define-read-only (can-vote-emergency (emergency-id uint))
+  (match (map-get? emergency-reports emergency-id)
+    emergency (and 
+      (< stacks-block-height (get voting-ends-at emergency))
+      (is-eq (get status emergency) STATUS_REPORTED))
+    false
+  )
+)
+
+(define-read-only (is-emergency-escalated (emergency-id uint))
+  (match (map-get? emergency-reports emergency-id)
+    emergency (get escalated emergency)
+    false
+  )
+)
+
+(define-read-only (get-emergency-severity-info (emergency-id uint))
+  (match (map-get? emergency-reports emergency-id)
+    emergency (some {
+      severity: (get severity emergency),
+      response-deadline: (get response-deadline emergency),
+      voting-ends-at: (get voting-ends-at emergency),
+      is-critical: (is-eq (get severity emergency) SEVERITY_CRITICAL)
+    })
+    none
+  )
+)
+
+
+
